@@ -1419,6 +1419,15 @@ export function observe<T extends (...args: any[]) => any>(
     try {
       const result = context.with(activeContext, () => fn.apply(this, args));
 
+      if (_isGenerator(result) || _isAsyncGenerator(result)) {
+        return _wrapGeneratorResult(result, {
+          observation,
+          activeContext,
+          captureOutput,
+          endOnExit: options?.endOnExit !== false,
+        }) as ReturnType<T>;
+      }
+
       // Handle async functions - check if result is a Promise
       if (result instanceof Promise) {
         return result.then(
@@ -1434,13 +1443,7 @@ export function observe<T extends (...args: any[]) => any>(
             return value;
           },
           (error: unknown) => {
-            observation.update({
-              level: "ERROR",
-              statusMessage:
-                (error instanceof Error ? error.message : String(error)) ||
-                "Function threw an error",
-              output: captureOutput ? { error: String(error) } : undefined,
-            });
+            _updateObservationWithError(observation, error, captureOutput);
 
             if (options?.endOnExit !== false) {
               observation.end();
@@ -1462,13 +1465,7 @@ export function observe<T extends (...args: any[]) => any>(
         return result as ReturnType<T>;
       }
     } catch (error: unknown) {
-      observation.update({
-        level: "ERROR",
-        statusMessage:
-          (error instanceof Error ? error.message : String(error)) ||
-          "Function threw an error",
-        output: captureOutput ? { error: String(error) } : undefined,
-      });
+      _updateObservationWithError(observation, error, captureOutput);
 
       if (options?.endOnExit !== false) {
         observation.end();
@@ -1487,6 +1484,121 @@ export function observe<T extends (...args: any[]) => any>(
  * @returns Captured arguments or error message
  * @internal
  */
+function _updateObservationWithError(
+  observation: LangfuseSpan,
+  error: unknown,
+  captureOutput: boolean,
+): void {
+  observation.update({
+    level: "ERROR",
+    statusMessage:
+      (error instanceof Error ? error.message : String(error)) ||
+      "Function threw an error",
+    output: captureOutput ? { error: String(error) } : undefined,
+  });
+}
+
+const GENERATOR_PROTOTYPE: object = Object.getPrototypeOf(
+  function* () {},
+).prototype;
+
+const ASYNC_GENERATOR_PROTOTYPE: object = Object.getPrototypeOf(
+  async function* () {},
+).prototype;
+
+function _isGenerator(value: unknown): value is Generator {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.prototype.isPrototypeOf.call(GENERATOR_PROTOTYPE, value)
+  );
+}
+
+function _isAsyncGenerator(value: unknown): value is AsyncGenerator {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    Object.prototype.isPrototypeOf.call(ASYNC_GENERATOR_PROTOTYPE, value)
+  );
+}
+
+function _wrapGeneratorResult(
+  generator: Generator | AsyncGenerator,
+  params: {
+    observation: LangfuseSpan;
+    activeContext: Context;
+    captureOutput: boolean;
+    endOnExit: boolean;
+  },
+): Generator | AsyncGenerator {
+  const { observation, activeContext, captureOutput, endOnExit } = params;
+  const items: unknown[] = [];
+  let finished = false;
+
+  const finish = (error?: { value: unknown }) => {
+    if (finished) return;
+    finished = true;
+
+    if (error) {
+      _updateObservationWithError(observation, error.value, captureOutput);
+    } else if (captureOutput) {
+      observation.update({
+        output: items.every((item) => typeof item === "string")
+          ? items.join("")
+          : items,
+      });
+    }
+
+    if (endOnExit) {
+      observation.end();
+    }
+  };
+
+  const record = (result: IteratorResult<unknown>) => {
+    if (result.done) {
+      finish();
+    } else if (captureOutput && !finished) {
+      items.push(result.value);
+    }
+
+    return result;
+  };
+
+  const fail = (error: unknown): never => {
+    finish({ value: error });
+    throw error;
+  };
+
+  if (_isGenerator(generator)) {
+    const step = (
+      call: () => IteratorResult<unknown>,
+    ): IteratorResult<unknown> => {
+      try {
+        return record(context.with(activeContext, call));
+      } catch (error) {
+        return fail(error);
+      }
+    };
+
+    return Object.assign(Object.create(Object.getPrototypeOf(generator)), {
+      next: (...args: [] | [unknown]) => step(() => generator.next(...args)),
+      return: (value: unknown) => step(() => generator.return(value)),
+      throw: (error: unknown) => step(() => generator.throw(error)),
+    }) as Generator;
+  }
+
+  const step = (
+    call: () => Promise<IteratorResult<unknown>>,
+  ): Promise<IteratorResult<unknown>> =>
+    context.with(activeContext, call).then(record, fail);
+
+  return Object.assign(Object.create(Object.getPrototypeOf(generator)), {
+    next: (...args: [] | [unknown]) => step(() => generator.next(...args)),
+    return: (value: unknown) => step(() => generator.return(value)),
+    throw: (error: unknown) => step(() => generator.throw(error)),
+  }) as AsyncGenerator;
+}
+
 function _captureArguments(args: unknown[]): unknown {
   try {
     if (args.length === 0) return undefined;

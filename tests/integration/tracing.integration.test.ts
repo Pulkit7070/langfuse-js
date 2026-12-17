@@ -3640,6 +3640,133 @@ describe("Tracing Methods Interoperability E2E Tests", () => {
   });
 
   describe("observe function wrapper", () => {
+    describe("Generator functions", () => {
+      it("should keep the observation open and active while an async generator is consumed", async () => {
+        const streamAnswer = observe(
+          async function* (question: string) {
+            yield "Hel";
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            startObservation("child-step").end();
+            yield "lo";
+            yield ` ${question}`;
+          },
+          { name: "streamAnswer" },
+        );
+
+        const chunks: string[] = [];
+        for await (const chunk of streamAnswer("world")) {
+          chunks.push(chunk);
+        }
+
+        expect(chunks).toEqual(["Hel", "lo", " world"]);
+
+        await waitForSpanExport(testEnv.mockExporter, 2);
+
+        const parent = testEnv.mockExporter.getSpanByName("streamAnswer")!;
+        const child = testEnv.mockExporter.getSpanByName("child-step")!;
+
+        expect(child.parentSpanContext?.spanId).toBe(
+          parent.spanContext().spanId,
+        );
+        expect(child.spanContext().traceId).toBe(parent.spanContext().traceId);
+        assertions.expectSpanAttribute(
+          "streamAnswer",
+          LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT,
+          "Hello world",
+        );
+      });
+
+      it("should record the yielded items of a sync generator as output", async () => {
+        const numbers = observe(
+          function* () {
+            yield 1;
+            yield 2;
+          },
+          { name: "numbers" },
+        );
+
+        expect([...numbers()]).toEqual([1, 2]);
+
+        await waitForSpanExport(testEnv.mockExporter, 1);
+
+        assertions.expectSpanAttribute(
+          "numbers",
+          LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT,
+          "[1,2]",
+        );
+      });
+
+      it("should mark the observation as an error when an async generator throws", async () => {
+        const failing = observe(
+          async function* () {
+            yield "partial";
+            throw new Error("stream broke");
+          },
+          { name: "failing" },
+        );
+
+        const chunks: string[] = [];
+        await expect(async () => {
+          for await (const chunk of failing()) {
+            chunks.push(chunk);
+          }
+        }).rejects.toThrow("stream broke");
+
+        expect(chunks).toEqual(["partial"]);
+
+        await waitForSpanExport(testEnv.mockExporter, 1);
+
+        assertions.expectSpanAttribute(
+          "failing",
+          LangfuseOtelSpanAttributes.OBSERVATION_LEVEL,
+          "ERROR",
+        );
+        assertions.expectSpanAttribute(
+          "failing",
+          LangfuseOtelSpanAttributes.OBSERVATION_STATUS_MESSAGE,
+          "stream broke",
+        );
+      });
+
+      it("should end the observation with the consumed items when iteration stops early", async () => {
+        const counter = observe(
+          async function* () {
+            yield "a";
+            yield "b";
+            yield "c";
+          },
+          { name: "counter" },
+        );
+
+        for await (const chunk of counter()) {
+          if (chunk === "b") break;
+        }
+
+        await waitForSpanExport(testEnv.mockExporter, 1);
+
+        assertions.expectSpanAttribute(
+          "counter",
+          LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT,
+          "ab",
+        );
+      });
+
+      it("should return objects that only claim to be generators unchanged", async () => {
+        const fake = { [Symbol.toStringTag]: "Generator", data: 1 };
+        const result = observe(() => fake, { name: "fake-generator" })();
+
+        expect(result).toBe(fake);
+
+        await waitForSpanExport(testEnv.mockExporter, 1);
+
+        assertions.expectSpanAttribute(
+          "fake-generator",
+          LangfuseOtelSpanAttributes.OBSERVATION_OUTPUT,
+          '{"data":1}',
+        );
+      });
+    });
+
     describe("Basic functionality", () => {
       it("should wrap sync function and preserve signature", async () => {
         const originalFunc = (a: number, b: string): string => {
